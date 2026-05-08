@@ -32,7 +32,7 @@ mongoose.connect(process.env.MONGODB_URI)
     }
 });
 
-// ========== PROXY STREAM ROUTE ==========
+// ========== PROXY STREAM ROUTE (PASSTHROUGH ONLY) ==========
 const activeConnections = new Map();
 const fetchingUrls = new Set();
 
@@ -42,9 +42,6 @@ function killStream(mac, channelId) {
     const conn = activeConnections.get(key);
     console.log(`🪓 Force killing stream for MAC: ${mac}, Channel: ${channelId}`);
 
-    if (conn.ffmpeg && typeof conn.ffmpeg.kill === 'function') {
-      try { conn.ffmpeg.kill('SIGTERM'); } catch (e) {}
-    }
     if (conn.stream && typeof conn.stream.destroy === 'function') {
       try { conn.stream.destroy(); } catch (e) {}
     }
@@ -65,19 +62,18 @@ app.delete('/api/proxy/stream/:mac/:channelId', (req, res) => {
   res.json({ success: killed, message: killed ? 'Stream terminated' : 'Stream not found' });
 });
 
-// Main proxy stream endpoint
+// Main proxy stream endpoint - PASSTHROUGH ONLY
 app.get('/api/proxy/stream', async (req, res) => {
     let response = null;
     let connectionKey = null;
     
     try {
-        let { url, mac, channelId, force_sw } = req.query;
+        let { url, mac, channelId } = req.query;
         
         console.log('📥 Proxy request received:', { 
             url: url ? url.substring(0, 100) + '...' : 'missing',
             mac: mac || 'missing',
-            channelId: channelId || 'missing',
-            force_sw: force_sw || '0'
+            channelId: channelId || 'missing'
         });
         
         if (!url) {
@@ -97,7 +93,6 @@ app.get('/api/proxy/stream', async (req, res) => {
         }
 
         if (mac && mac !== 'unknown' && channelId && channelId !== 'unknown') {
-            console.log(`🪓 Killing existing stream for MAC: ${mac}, Channel: ${channelId}`);
             killStream(mac, channelId);
             await new Promise(resolve => setTimeout(resolve, 500));
         }
@@ -138,144 +133,43 @@ app.get('/api/proxy/stream', async (req, res) => {
         console.log('📥 Response status:', response.status);
 
         connectionKey = `${mac}_${channelId}`;
-        const needsTranscode = force_sw === '1';
         
-        if (needsTranscode) {
-            console.log('🎬 SW Mode - Using FFmpeg stdin (reliable)');
-            
-            const { spawn } = require('child_process');
-            const ffmpegStatic = require('ffmpeg-static');
-            
-            if (!ffmpegStatic) {
-                throw new Error('ffmpeg-static not found - run npm install ffmpeg-static');
-            }
-            
-const ffmpegArgs = [
-  '-loglevel', 'error',
-
-  '-fflags', 'nobuffer',
-  '-flags', 'low_delay',
-
-  '-analyzeduration', '500000',
-  '-probesize', '500000',
-
-  '-i', 'pipe:0',
-
-  '-map', '0:v:0',
-  '-map', '0:a:0?',
-
-  '-max_muxing_queue_size', '1024',
-
-  '-c:v', 'libx264',
-  '-preset', 'ultrafast',
-  '-tune', 'zerolatency',
-  '-threads', '2',
-
-  '-profile:v', 'baseline',
-  '-pix_fmt', 'yuv420p',
-
-  '-g', '15',
-
-  '-b:v', '1200k',
-  '-maxrate', '1500k',
-  '-bufsize', '1000k',
-
-  '-c:a', 'aac',
-  '-b:a', '96k',
-
-  '-f', 'mpegts',
-  'pipe:1'
-];
-          console.log(ffmpegArgs.join(' '));
-            
-            const ffmpeg = spawn(ffmpegStatic, ffmpegArgs, {
-                stdio: ['pipe', 'pipe', 'pipe']
-            });
-            
-            res.setHeader('Content-Type', 'video/mp2t');
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            res.setHeader('X-Transcoded', 'true');
-            res.setHeader('Connection', 'close');
-            
-            activeConnections.set(connectionKey, {
-                stream: response.data,
-                ffmpeg: ffmpeg,
-                res: res,
-                timestamp: Date.now()
-            });
-            
-            response.data.pipe(ffmpeg.stdin);
-            ffmpeg.stdout.pipe(res);
-            
-            ffmpeg.stderr.on('data', (data) => {
-                const msg = data.toString().trim();
-                if (msg && (msg.includes('error') || msg.includes('Error'))) {
-                    console.log('🎬 FFmpeg:', msg.substring(0, 200));
-                }
-            });
-            
-            ffmpeg.on('close', (code) => {
-                console.log(`🎬 FFmpeg closed (code ${code}) for ${connectionKey}`);
-                activeConnections.delete(connectionKey);
-                fetchingUrls.delete(urlKey);
-            });
-            
-            ffmpeg.on('error', (err) => {
-                console.error('❌ FFmpeg error:', err.message);
-                activeConnections.delete(connectionKey);
-                fetchingUrls.delete(urlKey);
-                if (!res.headersSent) {
-                    res.status(500).json({ error: 'Transcoding failed' });
-                }
-            });
-            
-            res.on('close', () => {
-                console.log(`🔌 Client disconnected for ${connectionKey}`);
-                try { ffmpeg.kill('SIGTERM'); } catch (e) {}
-                try { response.data.destroy(); } catch (e) {}
-                activeConnections.delete(connectionKey);
-                fetchingUrls.delete(urlKey);
-            });
-            
-        } else {
-            // Passthrough mode
-            console.log('📦 Passthrough mode');
-            
-            const responseHeaders = {
-                'Content-Type': response.headers['content-type'] || 'video/mp2t',
-                'Cache-Control': 'no-cache',
-                'Access-Control-Allow-Origin': '*',
-                'Connection': 'close'
-            };
-            
-            res.set(responseHeaders);
-            
-            activeConnections.set(connectionKey, {
-                stream: response.data,
-                res: res,
-                timestamp: Date.now()
-            });
-            
-            response.data.pipe(res);
-            
-            response.data.on('end', () => {
-                activeConnections.delete(connectionKey);
-                fetchingUrls.delete(urlKey);
-            });
-            
-            response.data.on('error', (err) => {
-                console.error('Stream error:', err.message);
-                activeConnections.delete(connectionKey);
-                fetchingUrls.delete(urlKey);
-            });
-            
-            res.on('close', () => {
-                try { response.data.destroy(); } catch (e) {}
-                activeConnections.delete(connectionKey);
-                fetchingUrls.delete(urlKey);
-            });
-        }
+        // ===== PASSTHROUGH ONLY =====
+        console.log('📦 Passthrough mode');
+        
+        const responseHeaders = {
+            'Content-Type': response.headers['content-type'] || 'video/mp2t',
+            'Cache-Control': 'no-cache',
+            'Access-Control-Allow-Origin': '*',
+            'Connection': 'close'
+        };
+        
+        res.set(responseHeaders);
+        
+        activeConnections.set(connectionKey, {
+            stream: response.data,
+            res: res,
+            timestamp: Date.now()
+        });
+        
+        response.data.pipe(res);
+        
+        response.data.on('end', () => {
+            activeConnections.delete(connectionKey);
+            fetchingUrls.delete(urlKey);
+        });
+        
+        response.data.on('error', (err) => {
+            console.error('Stream error:', err.message);
+            activeConnections.delete(connectionKey);
+            fetchingUrls.delete(urlKey);
+        });
+        
+        res.on('close', () => {
+            try { response.data.destroy(); } catch (e) {}
+            activeConnections.delete(connectionKey);
+            fetchingUrls.delete(urlKey);
+        });
 
     } catch (error) {
         console.error('❌ Proxy error:', error.message);
